@@ -1,0 +1,108 @@
+/*
+SUPERMARKET CUSTOMER ANALYSIS (DuckDB)
+Covers: RFM segmentation, churn, win-back list, category affinity.
+Input: supermarket_large_dataset.csv
+Note: each row is a line item, so "frequency" counts items, not store visits.
+*/
+
+-- SETUP: load the CSV
+CREATE OR REPLACE TABLE sales AS
+SELECT * FROM read_csv_auto('supermarket_large_dataset.csv', sample_size = -1);
+
+-- Keep completed purchases only
+CREATE OR REPLACE VIEW completed AS
+SELECT * FROM sales WHERE payment_status = 'Completed';
+
+-- 1. RFM SEGMENTATION
+-- Recency = days since last purchase; Frequency = line items; Monetary = net sales.
+-- value_quartile 4 = top spenders; "active" means bought within 180 days.
+CREATE OR REPLACE TABLE rfm AS
+WITH base AS (
+    SELECT customer_id,
+           DATE_DIFF('day', MAX(transaction_date),
+                     (SELECT MAX(transaction_date) FROM completed)) AS recency,
+           COUNT(*) AS frequency,
+           SUM(net_sales) AS monetary
+    FROM completed
+    GROUP BY customer_id
+)
+SELECT *,
+       NTILE(4) OVER (ORDER BY monetary, customer_id) AS value_quartile,
+       CASE WHEN recency <= 180 AND frequency >= 3 THEN 'Loyal'
+            WHEN recency <= 180 AND frequency = 2 THEN 'Developing'
+            WHEN recency <= 180 THEN 'Recent one-time'
+            WHEN frequency >= 2 THEN 'At risk repeat'
+            ELSE 'Lapsed one-time' END AS segment
+FROM base;
+
+-- Segment summary: size, recency, frequency and average spend
+SELECT segment,
+       COUNT(*) AS customers,
+       ROUND(AVG(recency)) AS avg_recency_days,
+       ROUND(AVG(frequency), 2) AS avg_purchases,
+       ROUND(AVG(monetary), 2) AS avg_spend
+FROM rfm
+GROUP BY segment
+ORDER BY avg_spend DESC;
+
+-- 2. CHURN
+-- Share of earlier customers with no purchase in the last 180 days of data.
+WITH cutoff AS (
+    SELECT MAX(transaction_date) - INTERVAL 180 DAY AS d FROM completed
+),
+history AS (
+    SELECT customer_id,
+           COUNT(*) FILTER (WHERE transaction_date <= d) AS past_purchases,
+           COUNT(*) FILTER (WHERE transaction_date > d) AS later_purchases
+    FROM completed CROSS JOIN cutoff
+    GROUP BY customer_id
+)
+SELECT LEAST(past_purchases, 4) AS past_purchases_capped_at_4,
+       COUNT(*) AS customers,
+       ROUND(100.0 * AVG(CASE WHEN later_purchases = 0 THEN 1 ELSE 0 END), 1) AS churn_percent
+FROM history
+WHERE past_purchases > 0
+GROUP BY 1
+ORDER BY 1;
+
+-- 3. WIN-BACK LIST
+-- Top 20 inactive customers among the highest spenders.
+SELECT customer_id, recency, frequency, ROUND(monetary, 2) AS monetary
+FROM rfm
+WHERE recency > 180 AND value_quartile = 4
+ORDER BY monetary DESC
+LIMIT 20;
+
+-- 4. CATEGORY AFFINITY
+-- Categories bought by the same customers (across all visits, not one basket).
+-- support = share buying both; confidence = share of A buyers who also buy B;
+-- lift > 1 = bought together more often than chance.
+-- Only pairs shared by at least 100 customers; top 20 by lift.
+WITH items AS (
+    SELECT DISTINCT customer_id, product_category FROM completed
+),
+total AS (SELECT COUNT(DISTINCT customer_id) AS n FROM items),
+singles AS (
+    SELECT product_category, COUNT(*) AS c FROM items GROUP BY 1
+),
+pairs AS (
+    SELECT a.product_category AS category_a,
+           b.product_category AS category_b,
+           COUNT(*) AS both_count
+    FROM items a
+    JOIN items b
+      ON a.customer_id = b.customer_id
+     AND a.product_category < b.product_category
+    GROUP BY 1, 2
+    HAVING COUNT(*) >= 100
+)
+SELECT p.category_a, p.category_b, p.both_count,
+       ROUND(p.both_count / t.n, 4) AS support,
+       ROUND(p.both_count / sa.c, 4) AS confidence_a_to_b,
+       ROUND(p.both_count * t.n / (sa.c * sb.c), 3) AS lift
+FROM pairs p
+JOIN singles sa ON sa.product_category = p.category_a
+JOIN singles sb ON sb.product_category = p.category_b
+CROSS JOIN total t
+ORDER BY lift DESC
+LIMIT 20;
